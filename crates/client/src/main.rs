@@ -2,13 +2,28 @@ mod network;
 
 use battleship_shared::{
     CellState, ClientMessage, Coord, GamePhase, ManualPlacement, OpenGame, PlacementClick,
-    PublicGameState, ServerMessage, BOARD_SIZE,
+    PlayerSlot, PublicGameState, ServerMessage, ViewerRole, BOARD_SIZE,
 };
 use dioxus::prelude::*;
 use network::{
     ensure_connection, GameClient, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT,
 };
 use std::collections::HashSet;
+
+#[derive(Clone)]
+struct SavedSession {
+    code: String,
+    player_name: String,
+    token: Option<String>,
+}
+
+fn player_name_from_state(state: &PublicGameState) -> Option<String> {
+    match state.role {
+        ViewerRole::Player(PlayerSlot::One) => Some(state.player_one_name.clone()),
+        ViewerRole::Player(PlayerSlot::Two) => state.player_two_name.clone(),
+        ViewerRole::Spectator => None,
+    }
+}
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 
@@ -18,8 +33,8 @@ fn main() {
 
 #[component]
 fn App() -> Element {
-    let player_name = use_signal(String::new);
-    let join_code = use_signal(String::new);
+    let mut player_name = use_signal(String::new);
+    let mut join_code = use_signal(String::new);
     let open_to_all = use_signal(|| false);
     let server_host = use_signal(|| DEFAULT_SERVER_HOST.to_string());
     let server_port = use_signal(|| DEFAULT_SERVER_PORT.to_string());
@@ -31,17 +46,27 @@ fn App() -> Element {
     let mut inbox = use_signal(|| None::<ServerMessage>);
     let client = use_signal(|| None::<GameClient>);
     let connected_url = use_signal(|| None::<String>);
+    let mut reconnect_session = use_signal(|| None::<SavedSession>);
 
     use_effect(move || {
         match inbox() {
             Some(ServerMessage::State(state)) => {
                 error.set(String::new());
+                if let Some(name) = player_name_from_state(&state) {
+                    reconnect_session.set(Some(SavedSession {
+                        code: state.code.clone(),
+                        player_name: name.clone(),
+                        token: state.reconnect_token.clone(),
+                    }));
+                    join_code.set(state.code.clone());
+                    player_name.set(name);
+                }
                 track_opponent_shots(
                     prev_your_board(),
-                    state.your_board,
+                    state.your_board(),
                     opponent_fire_animations,
                 );
-                prev_your_board.set(Some(state.your_board));
+                prev_your_board.set(Some(state.your_board()));
                 game_state.set(Some(state));
                 inbox.set(None);
             }
@@ -66,11 +91,15 @@ fn App() -> Element {
             p { class: "subtitle", "Rust + Dioxus multiplayer" }
 
             if let Some(state) = game_state() {
-                GameView {
-                    state,
-                    client,
-                    error,
-                    opponent_fire_animations,
+                if state.is_spectator() {
+                    SpectatorView { state, error }
+                } else {
+                    GameView {
+                        state,
+                        client,
+                        error,
+                        opponent_fire_animations,
+                    }
                 }
             } else {
                 LobbyView {
@@ -84,6 +113,7 @@ fn App() -> Element {
                     client,
                     connected_url,
                     inbox,
+                    reconnect_session,
                 }
             }
         }
@@ -102,6 +132,7 @@ fn LobbyView(
     client: Signal<Option<GameClient>>,
     connected_url: Signal<Option<String>>,
     inbox: Signal<Option<ServerMessage>>,
+    reconnect_session: Signal<Option<SavedSession>>,
 ) -> Element {
     rsx! {
         div { class: "card",
@@ -277,6 +308,120 @@ fn LobbyView(
                 }
             }
 
+            div { class: "section",
+                h2 { class: "section-title", "Spectate a game" }
+                p { class: "status", "Watch an in-progress game. Ship positions stay hidden until the battle ends." }
+                div { class: "row",
+                    input {
+                        placeholder: "Game code",
+                        value: "{join_code}",
+                        oninput: move |event| join_code.set(event.value().to_uppercase()),
+                    }
+                    button {
+                        class: "secondary",
+                        disabled: player_name.read().trim().is_empty() || join_code.read().trim().is_empty(),
+                        onclick: move |_| async move {
+                            error.set(String::new());
+                            if let Err(message) = ensure_connection(
+                                client,
+                                connected_url,
+                                &server_host.read(),
+                                &server_port.read(),
+                                inbox,
+                            ) {
+                                error.set(message);
+                                return;
+                            }
+                            if let Some(client) = client.read().clone() {
+                                client
+                                    .send_when_ready(ClientMessage::SpectateGame {
+                                        code: join_code.read().trim().to_string(),
+                                        spectator_name: player_name.read().trim().to_string(),
+                                    })
+                                    .await;
+                            }
+                        },
+                        "Spectate"
+                    }
+                }
+            }
+
+            div { class: "section",
+                h2 { class: "section-title", "Reconnect to your game" }
+                p { class: "status",
+                    "Use the game code shown when the game was created, plus the same name you played with."
+                }
+                div { class: "row",
+                    input {
+                        placeholder: "Game code",
+                        value: "{join_code}",
+                        oninput: move |event| join_code.set(event.value().to_uppercase()),
+                    }
+                    button {
+                        disabled: player_name.read().trim().is_empty() || join_code.read().trim().is_empty(),
+                        onclick: move |_| async move {
+                            error.set(String::new());
+                            if let Err(message) = ensure_connection(
+                                client,
+                                connected_url,
+                                &server_host.read(),
+                                &server_port.read(),
+                                inbox,
+                            ) {
+                                error.set(message);
+                                return;
+                            }
+                            if let Some(client) = client.read().clone() {
+                                client
+                                    .send_when_ready(ClientMessage::ReconnectByCode {
+                                        code: join_code.read().trim().to_string(),
+                                        player_name: player_name.read().trim().to_string(),
+                                    })
+                                    .await;
+                            }
+                        },
+                        "Reconnect"
+                    }
+                    if let Some(saved) = reconnect_session() {
+                        if let Some(token) = saved.token {
+                            button {
+                                class: "secondary",
+                                onclick: {
+                                    let code = saved.code.clone();
+                                    let token = token.clone();
+                                    move |_| {
+                                        let code = code.clone();
+                                        let token = token.clone();
+                                        spawn(async move {
+                                            error.set(String::new());
+                                            if let Err(message) = ensure_connection(
+                                                client,
+                                                connected_url,
+                                                &server_host.read(),
+                                                &server_port.read(),
+                                                inbox,
+                                            ) {
+                                                error.set(message);
+                                                return;
+                                            }
+                                            if let Some(client) = client.read().clone() {
+                                                client
+                                                    .send_when_ready(ClientMessage::Reconnect {
+                                                        code,
+                                                        token,
+                                                    })
+                                                    .await;
+                                            }
+                                        });
+                                    }
+                                },
+                                "Quick reconnect"
+                            }
+                        }
+                    }
+                }
+            }
+
             if !error.read().is_empty() {
                 p { class: "error", "{error}" }
             }
@@ -291,20 +436,23 @@ fn GameView(
     error: Signal<String>,
     opponent_fire_animations: Signal<HashSet<(u8, u8)>>,
 ) -> Element {
-    let placing = state.phase == GamePhase::PlacingShips && !state.you_ready;
+    let placing = state.phase == GamePhase::PlacingShips && !state.you_ready && !state.is_spectator();
     let mut placement = use_signal(ManualPlacement::new);
     let hover_coord = use_signal(|| None::<Coord>);
     let mut placement_warning = use_signal(String::new);
 
     let status = phase_message(&state, placing);
-    let is_my_turn = state.phase == GamePhase::InProgress && state.turn == Some(state.your_slot);
+    let your_slot = state.your_slot();
+    let is_my_turn = state.phase == GamePhase::InProgress
+        && your_slot.is_some()
+        && state.turn == your_slot;
     let can_fire = is_my_turn;
 
     rsx! {
         if let GamePhase::Finished { winner } = state.phase {
             div {
-                class: if winner == state.your_slot { "banner win" } else { "banner lose" },
-                if winner == state.your_slot {
+                class: if your_slot == Some(winner) { "banner win" } else { "banner lose" },
+                if your_slot == Some(winner) {
                     "You sank the enemy fleet. Victory!"
                 } else {
                     "Your fleet was destroyed. Defeat."
@@ -325,8 +473,14 @@ fn GameView(
             }
             p { class: "status",
                 "Players: {state.player_one_name}"
+                if !state.player_one_connected {
+                    " (disconnected)"
+                }
                 if let Some(name) = &state.player_two_name {
                     " vs {name}"
+                    if !state.player_two_connected {
+                        " (disconnected)"
+                    }
                 } else {
                     " vs waiting..."
                 }
@@ -401,8 +555,8 @@ fn GameView(
                 }
             } else {
                 BoardPanel {
-                    title: "Your Fleet",
-                    cells: state.your_board,
+                    title: String::from("Your Fleet"),
+                    cells: state.your_board(),
                     interactive: false,
                     highlight_turn: is_my_turn,
                     fire_animations: opponent_fire_animations,
@@ -410,8 +564,8 @@ fn GameView(
                 }
             }
             BoardPanel {
-                title: "Enemy Waters",
-                cells: state.opponent_board,
+                title: String::from("Enemy Waters"),
+                cells: state.opponent_board(),
                 interactive: can_fire,
                 highlight_turn: false,
                 client,
@@ -421,6 +575,85 @@ fn GameView(
         if !error.read().is_empty() {
             p { class: "error", "{error}" }
         }
+    }
+}
+
+#[component]
+fn SpectatorView(state: PublicGameState, error: Signal<String>) -> Element {
+    let status = spectator_phase_message(&state);
+    let player_one_title = format!("{}'s waters", state.player_one_name);
+    let player_two_title = format!(
+        "{}'s waters",
+        state.player_two_name.as_deref().unwrap_or("Player Two")
+    );
+
+    rsx! {
+        div { class: "banner banner-spectator", "{status}" }
+
+        div { class: "card",
+            p { class: "status",
+                span { class: "badge-spectator", "Spectating" }
+                " · Game code: "
+                span { class: "game-code", "{state.code}" }
+            }
+            p { class: "status",
+                "Players: {state.player_one_name}"
+                if !state.player_one_connected { " (disconnected)" }
+                if let Some(name) = &state.player_two_name {
+                    " vs {name}"
+                    if !state.player_two_connected { " (disconnected)" }
+                }
+            }
+        }
+
+        div { class: "boards",
+            BoardPanel {
+                title: player_one_title,
+                cells: state.player_one_board,
+                interactive: false,
+                highlight_turn: false,
+                client: Signal::new(None),
+            }
+            BoardPanel {
+                title: player_two_title,
+                cells: state.player_two_board,
+                interactive: false,
+                highlight_turn: false,
+                client: Signal::new(None),
+            }
+        }
+
+        if !error.read().is_empty() {
+            p { class: "error", "{error}" }
+        }
+    }
+}
+
+fn spectator_phase_message(state: &PublicGameState) -> String {
+    match state.phase {
+        GamePhase::PlacingShips => "Players are placing their fleets...".into(),
+        GamePhase::InProgress => {
+            let turn_name = match state.turn {
+                Some(PlayerSlot::One) => state.player_one_name.clone(),
+                Some(PlayerSlot::Two) => state
+                    .player_two_name
+                    .clone()
+                    .unwrap_or_else(|| "Player Two".into()),
+                None => "Unknown".into(),
+            };
+            format!("Battle in progress — {turn_name}'s turn")
+        }
+        GamePhase::Finished { winner } => {
+            let winner_name = match winner {
+                PlayerSlot::One => state.player_one_name.clone(),
+                PlayerSlot::Two => state
+                    .player_two_name
+                    .clone()
+                    .unwrap_or_else(|| "Player Two".into()),
+            };
+            format!("{winner_name} wins!")
+        }
+        GamePhase::WaitingForPlayers => "Waiting for players...".into(),
     }
 }
 
@@ -517,7 +750,7 @@ fn placement_cell_class(
 
 #[component]
 fn BoardPanel(
-    title: &'static str,
+    title: String,
     cells: [[CellState; BOARD_SIZE]; BOARD_SIZE],
     interactive: bool,
     highlight_turn: bool,
@@ -578,7 +811,9 @@ fn phase_message(state: &PublicGameState, placing: bool) -> String {
             "Place your fleet — largest ships first, then confirm.".into()
         }
         GamePhase::PlacingShips => "Waiting for your opponent to place ships...".into(),
-        GamePhase::InProgress if state.turn == Some(state.your_slot) => "Your turn — fire!".into(),
+        GamePhase::InProgress if state.your_slot().is_some_and(|slot| state.turn == Some(slot)) => {
+            "Your turn — fire!".into()
+        }
         GamePhase::InProgress => "Opponent's turn...".into(),
         GamePhase::Finished { .. } => String::new(),
     }

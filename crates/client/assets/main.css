@@ -319,6 +319,20 @@ button:disabled {
   font-size: 0.9rem;
 }
 
+.badge-spectator {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(155, 89, 182, 0.25);
+  color: #dcc4f0;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.banner-spectator {
+  background: rgba(155, 89, 182, 0.18);
+}
+
 .badge-open {
   display: inline-block;
   padding: 0.15rem 0.5rem;

@@ -1,11 +1,13 @@
 //! Shared Battleship types and game logic used by both client and server.
 
+mod game_fsm;
 mod placement;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+pub use game_fsm::{GameError, GameEvent, GameState};
 pub use placement::{has_valid_placement_for, ManualPlacement, PlacementAction, PlacementClick};
 
 pub const BOARD_SIZE: usize = 10;
@@ -106,7 +108,7 @@ pub struct ShipPlacement {
     pub orientation: Orientation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Board {
     pub cells: [[CellState; BOARD_SIZE]; BOARD_SIZE],
     pub ships: Vec<ShipPlacement>,
@@ -299,19 +301,65 @@ pub enum GamePhase {
     Finished { winner: PlayerSlot },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewerRole {
+    Player(PlayerSlot),
+    Spectator,
+}
+
+impl ViewerRole {
+    pub fn player_slot(self) -> Option<PlayerSlot> {
+        match self {
+            Self::Player(slot) => Some(slot),
+            Self::Spectator => None,
+        }
+    }
+
+    pub fn is_spectator(self) -> bool {
+        matches!(self, Self::Spectator)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicGameState {
     pub code: String,
     pub phase: GamePhase,
-    pub your_slot: PlayerSlot,
+    pub role: ViewerRole,
     pub turn: Option<PlayerSlot>,
-    pub your_board: [[CellState; BOARD_SIZE]; BOARD_SIZE],
-    pub opponent_board: [[CellState; BOARD_SIZE]; BOARD_SIZE],
     pub player_one_name: String,
     pub player_two_name: Option<String>,
+    pub player_one_board: [[CellState; BOARD_SIZE]; BOARD_SIZE],
+    pub player_two_board: [[CellState; BOARD_SIZE]; BOARD_SIZE],
     pub you_ready: bool,
     pub opponent_ready: bool,
     pub open_to_all: bool,
+    pub reconnect_token: Option<String>,
+    pub player_one_connected: bool,
+    pub player_two_connected: bool,
+}
+
+impl PublicGameState {
+    pub fn your_slot(&self) -> Option<PlayerSlot> {
+        self.role.player_slot()
+    }
+
+    pub fn is_spectator(&self) -> bool {
+        self.role.is_spectator()
+    }
+
+    pub fn your_board(&self) -> [[CellState; BOARD_SIZE]; BOARD_SIZE] {
+        match self.role {
+            ViewerRole::Player(_) => self.player_one_board,
+            ViewerRole::Spectator => [[CellState::Empty; BOARD_SIZE]; BOARD_SIZE],
+        }
+    }
+
+    pub fn opponent_board(&self) -> [[CellState; BOARD_SIZE]; BOARD_SIZE] {
+        match self.role {
+            ViewerRole::Player(_) => self.player_two_board,
+            ViewerRole::Spectator => [[CellState::Empty; BOARD_SIZE]; BOARD_SIZE],
+        }
+    }
 }
 
 /// A public lobby entry visible to players searching for open games.
@@ -401,6 +449,9 @@ pub enum ClientMessage {
     },
     ListOpenGames,
     JoinGame { code: String, player_name: String },
+    ReconnectByCode { code: String, player_name: String },
+    Reconnect { code: String, token: String },
+    SpectateGame { code: String, spectator_name: String },
     PlaceShips { ships: Vec<ShipPlacement> },
     RandomFleet,
     Fire { coord: Coord },

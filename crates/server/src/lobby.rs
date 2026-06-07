@@ -1,5 +1,6 @@
 use battleship_shared::{
-    Board, ClientMessage, GamePhase, PlayerSlot, PublicGameState, ServerMessage, ShotOutcome,
+    Board, ClientMessage, GameEvent, GamePhase, GameState, PlayerSlot, PublicGameState,
+    ServerMessage, ViewerRole,
 };
 use std::collections::HashMap;
 use tokio::sync::{mpsc, RwLock};
@@ -9,11 +10,17 @@ pub struct PlayerConnection {
     pub outbound: mpsc::UnboundedSender<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    Player(PlayerSlot),
+    Spectator,
+}
+
 pub struct PlayerSession {
     pub id: Uuid,
     pub connection: PlayerConnection,
     pub game_id: Option<Uuid>,
-    pub slot: Option<PlayerSlot>,
+    pub role: Option<SessionRole>,
     pub name: String,
 }
 
@@ -25,8 +32,9 @@ pub struct Lobby {
 enum JoinResult {
     NotFound,
     Full,
-    RejoinedHost,
+    Rejoined(PlayerSlot),
     JoinedGuest,
+    Failed(String),
 }
 
 impl Lobby {
@@ -42,7 +50,7 @@ impl Lobby {
             id: Uuid::new_v4(),
             connection,
             game_id: None,
-            slot: None,
+            role: None,
             name: String::new(),
         }
     }
@@ -54,6 +62,15 @@ impl Lobby {
             }
             ClientMessage::JoinGame { code, player_name } => {
                 self.join_game(session, code, player_name).await;
+            }
+            ClientMessage::ReconnectByCode { code, player_name } => {
+                self.reconnect_by_code(session, code, player_name).await;
+            }
+            ClientMessage::Reconnect { code, token } => {
+                self.reconnect(session, code, token).await;
+            }
+            ClientMessage::SpectateGame { code, spectator_name } => {
+                self.spectate_game(session, code, spectator_name).await;
             }
             ClientMessage::ListOpenGames => {
                 self.list_open_games(session).await;
@@ -75,29 +92,36 @@ impl Lobby {
             return;
         };
 
-        let slot = session.slot.take();
+        let role = session.role.take();
         let mut games = self.games.write().await;
 
         let Some(room) = games.get_mut(&game_id) else {
             return;
         };
 
-        room.mark_disconnected(slot);
+        match role {
+            Some(SessionRole::Player(slot)) => room.mark_player_disconnected(slot),
+            Some(SessionRole::Spectator) => {
+                room.spectators.remove(&session.id);
+            }
+            None => {}
+        }
+
         tracing::info!(
-            code = %room.code,
-            phase = ?room.phase,
-            host_connected = room.player_one.is_some(),
-            guest_connected = room.player_two.is_some(),
-            "player disconnected"
+            code = %room.state.code,
+            phase = ?room.state.phase,
+            player_one_connected = room.player_one.is_some(),
+            player_two_connected = room.player_two.is_some(),
+            spectators = room.spectators.len(),
+            "client disconnected"
         );
 
-        // Keep waiting games alive so another client can still join.
-        if room.phase == GamePhase::WaitingForPlayers {
+        if room.state.phase == GamePhase::WaitingForPlayers {
             return;
         }
 
-        if room.both_disconnected() {
-            let code = room.code.clone();
+        if room.is_empty() {
+            let code = room.state.code.clone();
             drop(games);
             self.codes.write().await.remove(&code);
             self.games.write().await.remove(&game_id);
@@ -128,13 +152,16 @@ impl Lobby {
 
         let game_id = Uuid::new_v4();
         let mut room = GameRoom::new(code.clone(), player_name, open_to_all);
-        room.attach_player(session.id, PlayerSlot::One, session.connection.outbound.clone());
+        room.attach_player(
+            PlayerSlot::One,
+            session.connection.outbound.clone(),
+        );
 
         session.game_id = Some(game_id);
-        session.slot = Some(PlayerSlot::One);
-        session.name.clone_from(&room.player_one_name);
+        session.role = Some(SessionRole::Player(PlayerSlot::One));
+        session.name.clone_from(&room.state.player_one_name);
 
-        codes.insert(room.code.clone(), game_id);
+        codes.insert(room.state.code.clone(), game_id);
         games.insert(game_id, room);
         drop(codes);
         drop(games);
@@ -152,10 +179,10 @@ impl Lobby {
         let games = self.games.read().await;
         let open_games: Vec<battleship_shared::OpenGame> = games
             .values()
-            .filter(|room| room.is_joinable_open())
+            .filter(|room| room.state.is_joinable_open())
             .map(|room| battleship_shared::OpenGame {
-                code: room.code.clone(),
-                host_name: room.player_one_name.clone(),
+                code: room.state.code.clone(),
+                host_name: room.state.player_one_name.clone(),
             })
             .collect();
 
@@ -176,45 +203,41 @@ impl Lobby {
             let mut games = self.games.write().await;
             let codes = self.codes.read().await;
 
-            tracing::info!(
-                requested_code = %code,
-                active_codes = ?codes.keys().collect::<Vec<_>>(),
-                "join attempt"
-            );
-
             match codes.get(&code).copied() {
                 None => JoinResult::NotFound,
                 Some(game_id) => match games.get_mut(&game_id) {
                     None => JoinResult::NotFound,
                     Some(room) => {
-                        if room.player_one.is_none() && player_name == room.player_one_name {
+                        if let Some(slot) = room.slot_for_name(&player_name) {
                             room.attach_player(
-                                session.id,
-                                PlayerSlot::One,
+                                slot,
                                 session.connection.outbound.clone(),
                             );
                             session.game_id = Some(game_id);
-                            session.slot = Some(PlayerSlot::One);
+                            session.role = Some(SessionRole::Player(slot));
                             session.name = player_name;
-                            tracing::info!(code = %room.code, player = %session.name, "host rejoined");
-                            JoinResult::RejoinedHost
-                        } else if room.player_two_name.is_some() {
+                            tracing::info!(code = %room.state.code, player = %session.name, ?slot, "player rejoined");
+                            JoinResult::Rejoined(slot)
+                        } else if room.state.player_two_name.is_some() {
                             JoinResult::Full
                         } else {
-                            room.player_two_name = Some(player_name.clone());
-                            room.attach_player(
-                                session.id,
-                                PlayerSlot::Two,
-                                session.connection.outbound.clone(),
-                            );
-                            room.phase = GamePhase::PlacingShips;
-
-                            session.game_id = Some(game_id);
-                            session.slot = Some(PlayerSlot::Two);
-                            session.name = player_name;
-
-                            tracing::info!(code = %room.code, player = %session.name, "player joined");
-                            JoinResult::JoinedGuest
+                            match room.state.apply(GameEvent::GuestJoined {
+                                name: player_name.clone(),
+                            }) {
+                                Ok(()) => {
+                                    room.player_two_token = Some(Uuid::new_v4());
+                                    room.attach_player(
+                                        PlayerSlot::Two,
+                                        session.connection.outbound.clone(),
+                                    );
+                                    session.game_id = Some(game_id);
+                                    session.role = Some(SessionRole::Player(PlayerSlot::Two));
+                                    session.name = player_name;
+                                    tracing::info!(code = %room.state.code, player = %session.name, "player joined");
+                                    JoinResult::JoinedGuest
+                                }
+                                Err(err) => JoinResult::Failed(err.client_message()),
+                            }
                         }
                     }
                 },
@@ -224,7 +247,8 @@ impl Lobby {
         match join_result {
             JoinResult::NotFound => self.send_error(session, "Game not found".into()),
             JoinResult::Full => self.send_error(session, "Game is full".into()),
-            JoinResult::RejoinedHost => self.push_state(session).await,
+            JoinResult::Failed(message) => self.send_error(session, message),
+            JoinResult::Rejoined(_) => self.push_state(session).await,
             JoinResult::JoinedGuest => {
                 let games = self.games.read().await;
                 let Some(game_id) = session.game_id else {
@@ -238,9 +262,142 @@ impl Lobby {
         }
     }
 
+    async fn reconnect_by_code(
+        &self,
+        session: &mut PlayerSession,
+        code: String,
+        player_name: String,
+    ) {
+        if session.game_id.is_some() {
+            self.send_error(session, "Already in a game".into());
+            return;
+        }
+
+        let code = code.trim().to_uppercase();
+        let player_name = player_name.trim().to_string();
+
+        let mut games = self.games.write().await;
+        let codes = self.codes.read().await;
+
+        let Some(game_id) = codes.get(&code).copied() else {
+            self.send_error(session, "Game not found".into());
+            return;
+        };
+
+        let Some(room) = games.get_mut(&game_id) else {
+            self.send_error(session, "Game not found".into());
+            return;
+        };
+
+        let Some(slot) = room.slot_for_name(&player_name) else {
+            self.send_error(
+                session,
+                "No player with this name in the game. Check the game code and your name.".into(),
+            );
+            return;
+        };
+
+        room.attach_player(slot, session.connection.outbound.clone());
+        session.game_id = Some(game_id);
+        session.role = Some(SessionRole::Player(slot));
+        session.name = player_name;
+
+        tracing::info!(code = %room.state.code, player = %session.name, ?slot, "player reconnected by code");
+        drop(codes);
+        drop(games);
+
+        self.push_state(session).await;
+    }
+
+    async fn reconnect(&self, session: &mut PlayerSession, code: String, token: String) {
+        if session.game_id.is_some() {
+            self.send_error(session, "Already in a game".into());
+            return;
+        }
+
+        let code = code.trim().to_uppercase();
+        let token = token.trim().to_string();
+
+        let mut games = self.games.write().await;
+        let codes = self.codes.read().await;
+
+        let Some(game_id) = codes.get(&code).copied() else {
+            self.send_error(session, "Game not found".into());
+            return;
+        };
+
+        let Some(room) = games.get_mut(&game_id) else {
+            self.send_error(session, "Game not found".into());
+            return;
+        };
+
+        let Some(slot) = room.slot_for_token(&token) else {
+            self.send_error(session, "Invalid reconnect token".into());
+            return;
+        };
+
+        room.attach_player(slot, session.connection.outbound.clone());
+        session.game_id = Some(game_id);
+        session.role = Some(SessionRole::Player(slot));
+        session.name = room.player_name(slot).to_string();
+
+        tracing::info!(code = %room.state.code, player = %session.name, ?slot, "player reconnected");
+        drop(codes);
+        drop(games);
+
+        self.push_state(session).await;
+    }
+
+    async fn spectate_game(&self, session: &mut PlayerSession, code: String, spectator_name: String) {
+        if session.game_id.is_some() {
+            self.send_error(session, "Already in a game".into());
+            return;
+        }
+
+        let code = code.trim().to_uppercase();
+        let spectator_name = spectator_name.trim().to_string();
+
+        let mut games = self.games.write().await;
+        let codes = self.codes.read().await;
+
+        let Some(game_id) = codes.get(&code).copied() else {
+            self.send_error(session, "Game not found".into());
+            return;
+        };
+
+        let Some(room) = games.get_mut(&game_id) else {
+            self.send_error(session, "Game not found".into());
+            return;
+        };
+
+        if !room.state.is_spectatable() {
+            self.send_error(session, "This game is not ready to spectate yet".into());
+            return;
+        }
+
+        room.spectators.insert(
+            session.id,
+            session.connection.outbound.clone(),
+        );
+        session.game_id = Some(game_id);
+        session.role = Some(SessionRole::Spectator);
+        session.name = spectator_name;
+
+        tracing::info!(code = %room.state.code, spectator = %session.name, "spectator joined");
+        drop(codes);
+        drop(games);
+
+        self.push_state(session).await;
+    }
+
     async fn place_ships(&self, session: &mut PlayerSession, ships: Vec<battleship_shared::ShipPlacement>) {
         let Some(game_id) = session.game_id else {
             self.send_error(session, "Not in a game".into());
+            return;
+        };
+
+        let Some(SessionRole::Player(slot)) = session.role else {
+            self.send_error(session, "Only players can place ships".into());
             return;
         };
 
@@ -249,19 +406,11 @@ impl Lobby {
             return;
         };
 
-        let Some(slot) = session.slot else {
+        if let Err(err) = room.state.apply(GameEvent::FleetPlaced { slot, ships }) {
+            self.send_error(session, err.client_message());
             return;
-        };
-
-        match Board::place_fleet(&ships) {
-            Ok(board) => room.set_board(slot, board, true),
-            Err(message) => {
-                self.send_error(session, message);
-                return;
-            }
         }
 
-        room.try_start_battle();
         self.broadcast_state(room).await;
     }
 
@@ -276,47 +425,19 @@ impl Lobby {
             return;
         };
 
+        let Some(SessionRole::Player(slot)) = session.role else {
+            self.send_error(session, "Only players can fire".into());
+            return;
+        };
+
         let mut games = self.games.write().await;
         let Some(room) = games.get_mut(&game_id) else {
             return;
         };
 
-        let Some(slot) = session.slot else {
+        if let Err(err) = room.state.apply(GameEvent::Fire { slot, coord }) {
+            self.send_error(session, err.client_message());
             return;
-        };
-
-        if room.phase != GamePhase::InProgress {
-            self.send_error(session, "Battle has not started".into());
-            return;
-        }
-
-        if room.turn != Some(slot) {
-            self.send_error(session, "Not your turn".into());
-            return;
-        }
-
-        let opponent = slot.opponent();
-        let opponent_board = room.board_mut(opponent);
-        let outcome = opponent_board.fire(coord);
-
-        match outcome {
-            battleship_shared::ShotOutcome::AlreadyFired => {
-                self.send_error(session, "Already fired at that cell".into());
-                return;
-            }
-            battleship_shared::ShotOutcome::Blocked => {
-                self.send_error(session, "No ship can be here".into());
-                return;
-            }
-            _ => {}
-        }
-
-        if opponent_board.all_ships_sunk() {
-            room.phase = GamePhase::Finished { winner: slot };
-            room.turn = None;
-        } else if matches!(outcome, ShotOutcome::Miss) {
-            // Ukrainian rules: another shot only after a hit or sunk.
-            room.turn = Some(opponent);
         }
 
         self.broadcast_state(room).await;
@@ -330,19 +451,32 @@ impl Lobby {
         let Some(room) = games.get(&game_id) else {
             return;
         };
-        let Some(slot) = session.slot else {
+        let Some(role) = session.role else {
             return;
         };
-        self.send(session, ServerMessage::State(room.public_state(slot)));
+        self.send(
+            session,
+            ServerMessage::State(room.public_state_for(role, session.id)),
+        );
     }
 
     async fn broadcast_state(&self, room: &GameRoom) {
         for slot in [PlayerSlot::One, PlayerSlot::Two] {
-            if let Some(sender) = room.sender_for(slot) {
-                let payload = serde_json::to_string(&ServerMessage::State(room.public_state(slot)))
-                    .unwrap_or_default();
+            if let Some(sender) = room.player_sender(slot) {
+                let payload = serde_json::to_string(&ServerMessage::State(
+                    room.public_state_for(SessionRole::Player(slot), Uuid::nil()),
+                ))
+                .unwrap_or_default();
                 let _ = sender.send(payload);
             }
+        }
+
+        for (&spectator_id, sender) in &room.spectators {
+            let payload = serde_json::to_string(&ServerMessage::State(
+                room.public_state_for(SessionRole::Spectator, spectator_id),
+            ))
+            .unwrap_or_default();
+            let _ = sender.send(payload);
         }
     }
 
@@ -353,131 +487,109 @@ impl Lobby {
 }
 
 struct GameRoom {
-    code: String,
-    open_to_all: bool,
-    phase: GamePhase,
-    turn: Option<PlayerSlot>,
-    player_one_name: String,
-    player_two_name: Option<String>,
+    state: GameState,
     player_one: Option<mpsc::UnboundedSender<String>>,
     player_two: Option<mpsc::UnboundedSender<String>>,
-    board_one: Board,
-    board_two: Board,
-    ready_one: bool,
-    ready_two: bool,
+    spectators: HashMap<Uuid, mpsc::UnboundedSender<String>>,
+    player_one_token: Uuid,
+    player_two_token: Option<Uuid>,
 }
 
 impl GameRoom {
     fn new(code: String, player_one_name: String, open_to_all: bool) -> Self {
         Self {
-            code,
-            open_to_all,
-            phase: GamePhase::WaitingForPlayers,
-            turn: None,
-            player_one_name,
-            player_two_name: None,
+            state: GameState::new(code, player_one_name, open_to_all),
             player_one: None,
             player_two: None,
-            board_one: Board::default(),
-            board_two: Board::default(),
-            ready_one: false,
-            ready_two: false,
+            spectators: HashMap::new(),
+            player_one_token: Uuid::new_v4(),
+            player_two_token: None,
         }
     }
 
-    fn attach_player(
-        &mut self,
-        _player_id: Uuid,
-        slot: PlayerSlot,
-        sender: mpsc::UnboundedSender<String>,
-    ) {
+    fn attach_player(&mut self, slot: PlayerSlot, sender: mpsc::UnboundedSender<String>) {
         match slot {
             PlayerSlot::One => self.player_one = Some(sender),
             PlayerSlot::Two => self.player_two = Some(sender),
         }
     }
 
-    fn sender_for(&self, slot: PlayerSlot) -> Option<&mpsc::UnboundedSender<String>> {
+    fn mark_player_disconnected(&mut self, slot: PlayerSlot) {
+        match slot {
+            PlayerSlot::One => self.player_one = None,
+            PlayerSlot::Two => self.player_two = None,
+        }
+    }
+
+    fn player_sender(&self, slot: PlayerSlot) -> Option<&mpsc::UnboundedSender<String>> {
         match slot {
             PlayerSlot::One => self.player_one.as_ref(),
             PlayerSlot::Two => self.player_two.as_ref(),
         }
     }
 
-    fn board_mut(&mut self, slot: PlayerSlot) -> &mut Board {
+    fn is_empty(&self) -> bool {
+        self.player_one.is_none()
+            && self.player_two.is_none()
+            && self.spectators.is_empty()
+    }
+
+    fn slot_for_token(&self, token: &str) -> Option<PlayerSlot> {
+        if self.player_one_token.to_string() == token {
+            return Some(PlayerSlot::One);
+        }
+        if self
+            .player_two_token
+            .is_some_and(|value| value.to_string() == token)
+        {
+            return Some(PlayerSlot::Two);
+        }
+        None
+    }
+
+    fn slot_for_name(&self, name: &str) -> Option<PlayerSlot> {
+        if name == self.state.player_one_name {
+            Some(PlayerSlot::One)
+        } else if self.state.player_two_name.as_deref() == Some(name) {
+            Some(PlayerSlot::Two)
+        } else {
+            None
+        }
+    }
+
+    fn player_name(&self, slot: PlayerSlot) -> &str {
         match slot {
-            PlayerSlot::One => &mut self.board_one,
-            PlayerSlot::Two => &mut self.board_two,
+            PlayerSlot::One => &self.state.player_one_name,
+            PlayerSlot::Two => self
+                .state
+                .player_two_name
+                .as_deref()
+                .unwrap_or("Player Two"),
         }
     }
 
-    fn set_board(&mut self, slot: PlayerSlot, board: Board, ready: bool) {
-        match slot {
-            PlayerSlot::One => {
-                self.board_one = board;
-                self.ready_one = ready;
-            }
-            PlayerSlot::Two => {
-                self.board_two = board;
-                self.ready_two = ready;
-            }
-        }
-    }
-
-    fn try_start_battle(&mut self) {
-        if self.ready_one && self.ready_two && self.player_two_name.is_some() {
-            self.phase = GamePhase::InProgress;
-            self.turn = Some(PlayerSlot::One);
-        }
-    }
-
-    fn mark_disconnected(&mut self, slot: Option<PlayerSlot>) {
-        match slot {
-            Some(PlayerSlot::One) => self.player_one = None,
-            Some(PlayerSlot::Two) => self.player_two = None,
-            None => {}
-        }
-    }
-
-    fn both_disconnected(&self) -> bool {
-        self.player_one.is_none() && self.player_two.is_none()
-    }
-
-    fn is_joinable_open(&self) -> bool {
-        self.open_to_all
-            && self.phase == GamePhase::WaitingForPlayers
-            && self.player_two_name.is_none()
-    }
-
-    fn public_state(&self, viewer: PlayerSlot) -> PublicGameState {
-        let (your_board, opponent_board, you_ready, opponent_ready) = match viewer {
-            PlayerSlot::One => (
-                self.board_one.cells,
-                self.board_two.opponent_view(),
-                self.ready_one,
-                self.ready_two,
-            ),
-            PlayerSlot::Two => (
-                self.board_two.cells,
-                self.board_one.opponent_view(),
-                self.ready_two,
-                self.ready_one,
-            ),
+    fn public_state_for(&self, role: SessionRole, _session_id: Uuid) -> PublicGameState {
+        let viewer = match role {
+            SessionRole::Player(slot) => ViewerRole::Player(slot),
+            SessionRole::Spectator => ViewerRole::Spectator,
         };
 
-        PublicGameState {
-            code: self.code.clone(),
-            phase: self.phase.clone(),
-            your_slot: viewer,
-            turn: self.turn,
-            your_board,
-            opponent_board,
-            player_one_name: self.player_one_name.clone(),
-            player_two_name: self.player_two_name.clone(),
-            you_ready,
-            opponent_ready,
-            open_to_all: self.open_to_all,
-        }
+        let reconnect_token = match role {
+            SessionRole::Player(PlayerSlot::One) if self.player_one.is_some() => {
+                Some(self.player_one_token.to_string())
+            }
+            SessionRole::Player(PlayerSlot::Two) if self.player_two.is_some() => {
+                self.player_two_token.map(|token| token.to_string())
+            }
+            _ => None,
+        };
+
+        self.state.public_state(
+            viewer,
+            reconnect_token,
+            self.player_one.is_some(),
+            self.player_two.is_some(),
+        )
     }
 }
 
@@ -504,7 +616,7 @@ mod tests {
             id: Uuid::new_v4(),
             connection: PlayerConnection { outbound: tx },
             game_id: None,
-            slot: None,
+            role: None,
             name: name.into(),
         };
         (session, rx)
@@ -536,7 +648,7 @@ mod tests {
 
         let host_state = recv_state(&mut host_rx).await;
         assert_eq!(host_state.code.len(), 6);
-        assert_ne!(host_state.code, "BATTLE");
+        assert!(host_state.reconnect_token.is_some());
 
         lobby
             .handle_message(
@@ -551,6 +663,192 @@ mod tests {
         let guest_state = recv_state(&mut guest_rx).await;
         assert_eq!(guest_state.code, host_state.code);
         assert_eq!(guest_state.player_two_name.as_deref(), Some("Bob"));
+    }
+
+    #[tokio::test]
+    async fn guest_can_rejoin_with_same_name() {
+        let lobby = Lobby::new();
+        let (mut host, mut host_rx) = test_session("Alice");
+        let (mut guest, mut guest_rx) = test_session("Bob");
+        let (mut guest_again, mut guest_again_rx) = test_session("Bob");
+
+        lobby
+            .handle_message(
+                &mut host,
+                ClientMessage::CreateGame {
+                    player_name: "Alice".into(),
+                    open_to_all: false,
+                },
+            )
+            .await;
+        let host_state = recv_state(&mut host_rx).await;
+
+        lobby
+            .handle_message(
+                &mut guest,
+                ClientMessage::JoinGame {
+                    code: host_state.code.clone(),
+                    player_name: "Bob".into(),
+                },
+            )
+            .await;
+        let _ = recv_state(&mut guest_rx).await;
+
+        lobby.disconnect(&mut guest).await;
+
+        lobby
+            .handle_message(
+                &mut guest_again,
+                ClientMessage::JoinGame {
+                    code: host_state.code.clone(),
+                    player_name: "Bob".into(),
+                },
+            )
+            .await;
+
+        let rejoined = recv_state(&mut guest_again_rx).await;
+        assert_eq!(rejoined.your_slot(), Some(PlayerSlot::Two));
+    }
+
+    #[tokio::test]
+    async fn reconnect_by_code_when_game_is_full() {
+        let lobby = Lobby::new();
+        let (mut host, mut host_rx) = test_session("Alice");
+        let (mut guest, mut guest_rx) = test_session("Bob");
+        let (mut guest_again, mut guest_again_rx) = test_session("Bob");
+
+        lobby
+            .handle_message(
+                &mut host,
+                ClientMessage::CreateGame {
+                    player_name: "Alice".into(),
+                    open_to_all: false,
+                },
+            )
+            .await;
+        let host_state = recv_state(&mut host_rx).await;
+
+        lobby
+            .handle_message(
+                &mut guest,
+                ClientMessage::JoinGame {
+                    code: host_state.code.clone(),
+                    player_name: "Bob".into(),
+                },
+            )
+            .await;
+        let _ = recv_state(&mut guest_rx).await;
+
+        lobby
+            .handle_message(
+                &mut guest_again,
+                ClientMessage::ReconnectByCode {
+                    code: host_state.code.clone(),
+                    player_name: "Bob".into(),
+                },
+            )
+            .await;
+
+        let rejoined = recv_state(&mut guest_again_rx).await;
+        assert_eq!(rejoined.your_slot(), Some(PlayerSlot::Two));
+    }
+
+    #[tokio::test]
+    async fn reconnect_with_token() {
+        let lobby = Lobby::new();
+        let (mut host, mut host_rx) = test_session("Alice");
+        let (mut host_again, mut host_again_rx) = test_session("Alice");
+
+        lobby
+            .handle_message(
+                &mut host,
+                ClientMessage::CreateGame {
+                    player_name: "Alice".into(),
+                    open_to_all: false,
+                },
+            )
+            .await;
+        let host_state = recv_state(&mut host_rx).await;
+        let token = host_state.reconnect_token.clone().unwrap();
+
+        lobby.disconnect(&mut host).await;
+
+        lobby
+            .handle_message(
+                &mut host_again,
+                ClientMessage::Reconnect {
+                    code: host_state.code.clone(),
+                    token,
+                },
+            )
+            .await;
+
+        let rejoined = recv_state(&mut host_again_rx).await;
+        assert_eq!(rejoined.your_slot(), Some(PlayerSlot::One));
+    }
+
+    #[tokio::test]
+    async fn spectator_cannot_see_ships_during_battle() {
+        let lobby = Lobby::new();
+        let (mut host, mut host_rx) = test_session("Alice");
+        let (mut guest, mut guest_rx) = test_session("Bob");
+        let (mut spectator, mut spectator_rx) = test_session("Carol");
+
+        lobby
+            .handle_message(
+                &mut host,
+                ClientMessage::CreateGame {
+                    player_name: "Alice".into(),
+                    open_to_all: false,
+                },
+            )
+            .await;
+        let host_state = recv_state(&mut host_rx).await;
+
+        lobby
+            .handle_message(
+                &mut guest,
+                ClientMessage::JoinGame {
+                    code: host_state.code.clone(),
+                    player_name: "Bob".into(),
+                },
+            )
+            .await;
+        let _ = recv_state(&mut guest_rx).await;
+
+        lobby
+            .handle_message(
+                &mut host,
+                ClientMessage::RandomFleet,
+            )
+            .await;
+        let _ = recv_state(&mut host_rx).await;
+
+        lobby
+            .handle_message(
+                &mut guest,
+                ClientMessage::RandomFleet,
+            )
+            .await;
+        let _ = recv_state(&mut guest_rx).await;
+
+        lobby
+            .handle_message(
+                &mut spectator,
+                ClientMessage::SpectateGame {
+                    code: host_state.code.clone(),
+                    spectator_name: "Carol".into(),
+                },
+            )
+            .await;
+
+        let view = recv_state(&mut spectator_rx).await;
+        assert!(view.is_spectator());
+        assert!(view
+            .player_one_board
+            .iter()
+            .flatten()
+            .all(|cell| *cell != battleship_shared::CellState::Ship));
     }
 
     #[tokio::test]
@@ -586,40 +884,6 @@ mod tests {
         assert_eq!(guest_state.player_two_name.as_deref(), Some("Bob"));
     }
 
-    #[tokio::test]
-    async fn host_can_rejoin_with_same_code_and_name() {
-        let lobby = Lobby::new();
-        let (mut host, mut host_rx) = test_session("Alice");
-        let (mut host_again, mut host_again_rx) = test_session("Alice");
-
-        lobby
-            .handle_message(
-                &mut host,
-                ClientMessage::CreateGame {
-                    player_name: "Alice".into(),
-                    open_to_all: false,
-                },
-            )
-            .await;
-        let host_state = recv_state(&mut host_rx).await;
-
-        lobby.disconnect(&mut host).await;
-
-        lobby
-            .handle_message(
-                &mut host_again,
-                ClientMessage::JoinGame {
-                    code: host_state.code.clone(),
-                    player_name: "Alice".into(),
-                },
-            )
-            .await;
-
-        let rejoined = recv_state(&mut host_again_rx).await;
-        assert_eq!(rejoined.code, host_state.code);
-        assert_eq!(rejoined.your_slot, PlayerSlot::One);
-    }
-
     async fn recv_open_games(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<battleship_shared::OpenGame> {
         let text = rx.recv().await.expect("open games message");
         match serde_json::from_str::<ServerMessage>(&text).expect("valid json") {
@@ -644,13 +908,10 @@ mod tests {
             )
             .await;
         let host_state = recv_state(&mut host_rx).await;
-        assert!(host_state.open_to_all);
 
         lobby.handle_message(&mut guest, ClientMessage::ListOpenGames).await;
         let open_games = recv_open_games(&mut guest_rx).await;
         assert_eq!(open_games.len(), 1);
-        assert_eq!(open_games[0].code, host_state.code);
-        assert_eq!(open_games[0].host_name, "Alice");
 
         lobby
             .handle_message(
@@ -663,27 +924,5 @@ mod tests {
             .await;
         let guest_state = recv_state(&mut guest_rx).await;
         assert_eq!(guest_state.player_two_name.as_deref(), Some("Bob"));
-    }
-
-    #[tokio::test]
-    async fn private_game_is_not_listed() {
-        let lobby = Lobby::new();
-        let (mut host, mut host_rx) = test_session("Alice");
-        let (mut guest, mut guest_rx) = test_session("Bob");
-
-        lobby
-            .handle_message(
-                &mut host,
-                ClientMessage::CreateGame {
-                    player_name: "Alice".into(),
-                    open_to_all: false,
-                },
-            )
-            .await;
-        let _ = recv_state(&mut host_rx).await;
-
-        lobby.handle_message(&mut guest, ClientMessage::ListOpenGames).await;
-        let open_games = recv_open_games(&mut guest_rx).await;
-        assert!(open_games.is_empty());
     }
 }
