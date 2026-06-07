@@ -586,6 +586,9 @@ fn SpectatorView(state: PublicGameState, error: Signal<String>) -> Element {
         "{}'s waters",
         state.player_two_name.as_deref().unwrap_or("Player Two")
     );
+    let in_progress = state.phase == GamePhase::InProgress;
+    let player_one_turn = in_progress && state.turn == Some(PlayerSlot::One);
+    let player_two_turn = in_progress && state.turn == Some(PlayerSlot::Two);
 
     rsx! {
         div { class: "banner banner-spectator", "{status}" }
@@ -611,14 +614,14 @@ fn SpectatorView(state: PublicGameState, error: Signal<String>) -> Element {
                 title: player_one_title,
                 cells: state.player_one_board,
                 interactive: false,
-                highlight_turn: false,
+                highlight_turn: player_one_turn,
                 client: Signal::new(None),
             }
             BoardPanel {
                 title: player_two_title,
                 cells: state.player_two_board,
                 interactive: false,
-                highlight_turn: false,
+                highlight_turn: player_two_turn,
                 client: Signal::new(None),
             }
         }
