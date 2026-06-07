@@ -1,0 +1,27 @@
+[package]
+name = "battleship-server"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "battleship_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "battleship-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+battleship-shared = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = "0.28"

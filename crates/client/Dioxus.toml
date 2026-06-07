@@ -1,0 +1,12 @@
+[application]
+name = "Battleship"
+identifier = "com.battleship.client"
+
+[web.app]
+title = "Battleship"
+
+[web.watcher]
+watch_path = ["src", "assets"]
+
+[bundle]
+icon = []
