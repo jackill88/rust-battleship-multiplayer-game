@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Battleship connects to a self-hosted ws:// game server (often on a LAN IP). -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

@@ -3,7 +3,9 @@
 A simple multiplayer Battleship game written in Rust.
 
 - **Server** — standalone WebSocket server (runs on Linux)
-- **Client** — Dioxus 0.7 UI for desktop and other platforms
+- **Client** — Dioxus 0.7 UI for desktop, web, and Android
+
+See [`android/README.md`](android/README.md) for building an APK.
 
 Clients connect to the server using its IP address and port (for example `192.168.1.10:8080`).
 

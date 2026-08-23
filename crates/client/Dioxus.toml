@@ -1,6 +1,9 @@
 [application]
 name = "Battleship"
+
+[bundle]
 identifier = "com.battleship.client"
+icon = []
 
 [web.app]
 title = "Battleship"
@@ -8,5 +11,12 @@ title = "Battleship"
 [web.watcher]
 watch_path = ["src", "assets"]
 
-[bundle]
-icon = []
+# Android 15 (API 35). See android/README.md.
+[android]
+identifier = "com.battleship.client"
+min_sdk = 24
+compile_sdk = 35
+target_sdk = 35
+
+[android.application]
+uses_cleartext_traffic = true
