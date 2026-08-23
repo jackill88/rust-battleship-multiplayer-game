@@ -3,3 +3,4 @@
 *.apk
 *.ipa
 .env
+android/dist/
